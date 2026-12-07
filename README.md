@@ -1,6 +1,38 @@
-# `aussieMoments`: Unbinned Multi-Dimensional Angular Moment Extraction
+# `glamour`: 
+GLAsgow MOments method with Unbinned density Ratios :
 
-`aussieMoments` extracts normalized partial-wave angular moments $H^\alpha(L, M)$ from unbinned particle-physics datasets (such as two-pseudoscalar photoproduction $\gamma p \to \pi\pi p$) as smooth, continuous functions of invariant mass $M$, momentum transfer $t$, or higher-dimensional kinematics—simultaneously correcting for complex detector acceptance holes and detector resolution smearing.
+AUSSIE enhanced Unbinned Multi-Dimensional Moment Extraction via
+
+Adversary-Free Gradient and Stationarity Matching
+
+Extracting angular moments from multi-dimensional photoproduction data
+
+requires decoupling the underlying intensity from geometric detector
+
+acceptance voids and finite tracking resolution. Traditional unbinned maximum likelihood
+
+extraction utilizes a Deep Neural Network (DNN) to learn a continuous data-to-simulation
+
+density ratio, which is subsequently integrated over a uniform phase space. However, this
+
+classical approach suffers from a zero acceptance effect in the presence of absolute
+
+acceptance holes. By parameterizing moment overlap integrals directly as continuous functions of
+
+kinematic variables via a physically constrained neural architecture, the framework isolates
+
+acceptance correction from resolution unfolding. In the ideal-resolution regime, it solves the
+
+inverse empirical acceptance matrix via pure value-matching. In the finite-smearing regime,
+
+it adapts the Adversary-free Unfolding SanS Iteration or Emulation (AUSSIE) framework,
+
+utilizing a density-weighted spatial AutoDiff loss to pull gradients through the detector
+
+smearing operator.
+
+
+`glamour` extracts normalized angular moments $H^\alpha(L, M)$ from unbinned particle-physics datasets (such as two-pseudoscalar photoproduction $\gamma p \to \pi\pi p$) as smooth, continuous functions of invariant mass $M$, momentum transfer $t$, or higher-dimensional kinematics—simultaneously correcting for complex detector acceptance holes and detector resolution smearing.
 
 ---
 
