@@ -25,7 +25,7 @@ smearing operator.
 
 ## Core Idea: The Two-Step Procedure
 
-At a high level, `aussieMoments` generalizes the familiar **"acceptance-correct, then fit"** workflow into a continuous, unbinned two-step neural pipeline:
+At a high level, `glamour` generalizes the familiar **"acceptance-correct, then fit"** workflow into a continuous, unbinned two-step neural pipeline:
 
 ```mermaid
 flowchart LR
@@ -45,10 +45,10 @@ flowchart LR
 
 ## What Is New Compared to Prior Approaches?
 
-While inspired by classical moment fitting and recent neural density-ratio methods, `aussieMoments` goes beyond standard *"acceptance-correct, then fit"* in four practical ways:
+While inspired by classical moment fitting and recent neural density-ratio methods, `glamour` goes beyond standard *"acceptance-correct, then fit"* in four practical ways:
 
 - **Eliminates "Void Dilution" in Detector Acceptance Holes:**
-  Earlier neural moment methods evaluate a trained Step-1 classifier over a uniform $4\pi$ phase-space grid to integrate out the angles. Where a detector has hard acceptance holes (zero efficiency in forward/backward caps, dead calorimeter strips, or fiducial gaps), the Step-1 classifier has seen no data and reverts toward its flat prior—biasing all extracted moments. `aussieMoments` evaluates Step 2 strictly on accepted simulation events (zero $4\pi$ phase-space integration) while enforcing physical intensity positivity across unseen regions, allowing the rigid spherical-harmonic basis to interpolate cleanly across detector holes.
+  Earlier neural moment methods evaluate a trained Step-1 classifier over a uniform $4\pi$ phase-space grid to integrate out the angles. Where a detector has hard acceptance holes (zero efficiency in forward/backward caps, dead calorimeter strips, or fiducial gaps), the Step-1 classifier has seen no data and reverts toward its flat prior—biasing all extracted moments. `glamour` evaluates Step 2 strictly on accepted simulation events (zero $4\pi$ phase-space integration) while enforcing physical intensity positivity across unseen regions, allowing the rigid spherical-harmonic basis to interpolate cleanly across detector holes.
 - **Unfolds Detector Resolution Without Iterative Reweighting (AUSSIE Deconvolution):**
   Fitting moments directly at the reconstructed level breaks down when angular or kinematic smearing blurs higher-$(L, M)$ structures. When your simulation includes generator-level truth branches (`*_true`) alongside reconstructed detector branches, Step 2 automatically switches to the **AUSSIE** (*Adversary-free Unfolding SanS Iteration or Emulation*) objective—matching forward-folded truth moments to the Step-1 reconstructed ratio in a single pass, with no iterative OmniFold loops.
 - **Continuous Multi-Dimensional Kinematics Without Binning:**
@@ -63,8 +63,8 @@ While inspired by classical moment fitting and recent neural density-ratio metho
 Create a Python 3.10+ environment with PyTorch (CUDA GPU strongly recommended) and scientific Python packages:
 
 ```bash
-conda create -n aussie_env python=3.11 -y
-conda activate aussie_env
+conda create -n glamour_env python=3.11 -y
+conda activate glamour_env
 
 # Install PyTorch (adjust CUDA version for your system if needed)
 pip install torch
@@ -76,14 +76,14 @@ pip install numpy scipy pandas matplotlib uproot
 Clone or enter the repository directory:
 
 ```bash
-cd aussieMoments
+cd glamour
 ```
 
 ---
 
 ## Quickstart & Demo Examples
 
-`aussieMoments` ships with a fast pure-Python toy Monte Carlo generator (`generate_toy_data.py`) that produces realistic $S, P, D, F$-wave photoproduction ROOT trees (`NO_HOLES` and `WITH_HOLES`) together with exact analytical truth moment tables.
+`glamour` ships with a fast pure-Python toy Monte Carlo generator (`generate_toy_data.py`) that produces realistic $S, P, D, F$-wave photoproduction ROOT trees (`NO_HOLES` and `WITH_HOLES`) together with exact analytical truth moment tables.
 
 ### Demo 1: 1D Invariant-Mass Moment Extraction with Detector Holes
 
@@ -155,7 +155,7 @@ python run_aussie_moments.py \
 
 ---
 
-## Adapting `aussieMoments` to Your Own Data
+## Adapting `glamour` to Your Own Data
 
 To run on your own experimental analysis, you need two ROOT files containing a `TTree`:
 1. **`--real_data`**: Your selected experimental events (supports unweighted events, signed background-subtraction `sWeights` via `--real_weight_col`, or positive probability `drWeights` paired with `--real_sweight_col` for exact uncertainty propagation).
@@ -177,7 +177,7 @@ Map your branch names and beam settings directly on the command line:
 
 ### Enabling Resolution Unfolding on Custom MC
 
-If your `--mc_data` ROOT tree also stores the generator-level ("thrown") truth values for each accepted MC event, `aussieMoments` matches them to your reconstructed branches using configurable `--truth_prefix` (default `""`) and `--truth_suffix` (default `"_true"`):
+If your `--mc_data` ROOT tree also stores the generator-level ("thrown") truth values for each accepted MC event, `glamour` matches them to your reconstructed branches using configurable `--truth_prefix` (default `""`) and `--truth_suffix` (default `"_true"`):
 
 - **Default `_true` suffix** (`MyMassCol_true`, `my_costheta_true`, `my_phi_true`, `my_polPhi_true`): detected automatically with no extra flags.
 - **Custom suffix** (e.g. `_gen` or `_thrown`): pass `--truth_suffix "_gen"`.
@@ -361,7 +361,7 @@ When truth branches are found, Step 1 trains on reconstructed variables and Step
 ## Repository Structure
 
 ```text
-aussieMoments/
+glamour/
 ├── run_aussie_moments.py         # Main CLI pipeline (Step 1 + Step 2 + Uncertainties + Plots)
 ├── generate_toy_data.py          # Pure-Python photoproduction toy MC & analytical truth generator
 └── src/
