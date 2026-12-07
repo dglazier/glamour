@@ -623,7 +623,13 @@ def main(args):
             has_truth_branches=args.has_truth_branches,
             mse_eval_space=args.mse_eval_space,
         )
-
+        # --- FIX: Fit the ZCA Whitening Matrix before any forward passes ---
+        if getattr(step2_trainer, 'aussie_ad_loss_fn', None) is not None and hasattr(step2_trainer.aussie_ad_loss_fn, 'fit_whitening'):
+            print(f"    [ZCA Whitening] Fitting preconditioning matrix for {args.step2_loss.upper()}...")
+            step2_trainer.aussie_ad_loss_fn.fit_whitening(step2_loader)
+        
+        # -------------------------------------------------------------------
+        
         # Snapshot best S1-S2 checkpoint starting immediately from Epoch 0, while capping
         # early-stopping warmup at <= 25 epochs so converged 160-epoch runs stop cleanly!
         tracker_2 = TrainingConvergenceTracker(
