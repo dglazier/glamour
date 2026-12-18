@@ -97,7 +97,7 @@ python generate_toy_data.py \
   --flat_events 2000000
 ```
 
-2. **Run the two-step extraction with uncertainties and plots** (all optimised hyperparameters—including the physics-informed semiparametric Step-1 classifier, 3 validation-gated residual boosting stages, `[256, 128]` acceptance-whitened Step-2 unfolder, and sample-adaptive batching—are enabled by default):
+2. **Run the two-step extraction with uncertainties and plots** (all optimised hyperparameters—including the physics-informed semiparametric Step-1 classifier, 3 differentiable residual boosting stages, `[256, 128]` acceptance-whitened Step-2 unfolder, and sample-adaptive batching—are enabled by default):
 
 ```bash
 python run_aussie_moments.py \
@@ -228,6 +228,7 @@ When truth branches are found, Step 1 trains on reconstructed variables and Step
 | `--eval_t` | `None` | Fixed value for the secondary kinematic variable (e.g. `t`) during primary extraction (defaults to weighted data mean). |
 | `--eval_t_slices` | `None` | Space-separated list of secondary kinematic slice values (e.g. `0.15 0.45 0.75`) to extract into `<out_dir>/t_*` subdirectories. |
 | `--truth_t_slices` | `None` | Space-separated truth moment files matching each entry of `--eval_t_slices`. |
+| `--no_integrate_secondary` | `False` | Evaluate top-level multi-D moments at fixed mean secondary kinematics $\langle t \rangle$ instead of integrating over secondary phase space. |
 | `--plot_l_scale` | `"2L+1"` | Visual display scaling for moment plots: `"2L+1"`, `"sqrt_2L+1"`, or `"none"`. |
 
 #### Branch Mapping, Beam Polarization & Generator Truth Branches
@@ -258,19 +259,22 @@ When truth branches are found, Step 1 trains on reconstructed variables and Step
 | `--calibrate_step1` | `True` | Apply zero-detriment 2-parameter post-hoc Bregman logit calibration on the held-out Step-1 validation split. |
 | `--no_calibrate_step1` | `False` | Disable post-hoc Step-1 Bregman validation calibration. |
 | `--no_periodic_embedding` | `False` | Disable smooth $S^2 \times S^1$ unit-vector periodic angle embedding in Step 1. |
+| `--kin_hidden_units` | `256 128` | Hidden layer widths of the semiparametric Step-1 kinematic harmonic trunk. |
+| `--joint_hidden_units` | `192 96` | Hidden layer widths of the semiparametric Step-1 joint angle–kinematic residual branch. |
 | `--dnn_hidden_units` | `1024 512 256 128` | Hidden layer widths for the unstructured MLP classifier (`--pure_mlp_classifier`). |
 | `--dnn_activation` | `"silu"` | Step-1 activation function: `"silu"`, `"swish"`, `"gelu"`, `"relu"`, or `"tanh"`. |
 | `--dnn_dropout_1` | `0.0` | Dropout rate after the first hidden layer in `--pure_mlp_classifier` mode. |
 | `--dnn_dropout_2` | `0.0` | Dropout rate after the second hidden layer in `--pure_mlp_classifier` mode. |
 | `--dnn_use_batchnorm` | `False` | Enable `BatchNorm1d` on the first two hidden layers in `--pure_mlp_classifier` mode. |
-| `--residual_stages` | `3` | Maximum number of validation-gated differentiable residual boosting stages after Step 1 (`0` disables). |
+| `--residual_stages` | `5` | Number of differentiable residual boosting stages enforced after Step 1 (`0` disables). |
+| `--gate_residual_stages` | `False` | Opt-in held-out pointwise validation pruning of residual stages (disabled by default so all `--residual_stages` are enforced). |
 | `--residual_type` | `"soft_trees"` | Differentiable residual booster architecture: `"soft_trees"` (smooth NODE oblivious trees) or `"harmonic_mlp"`. |
 | `--residual_trees` | `64` | Number of oblivious soft trees per boosting stage (`--residual_type soft_trees`). |
 | `--residual_depth` | `3` | Split depth of each oblivious soft tree ($2^d$ leaves per tree). |
 | `--residual_epochs` | `12` | Training epochs per residual boosting stage. |
 | `--residual_lr` | `3e-3` | Peak AdamW learning rate for residual boosting stages. |
-| `--residual_shrinkage` | `0.25` | Boosting shrinkage factor $\eta$ multiplying each accepted residual stage. |
-| `--residual_reg_lambda` | `1e-3` | $L_2$ leaf/weight regularization strength for residual boosting stages. |
+| `--residual_shrinkage` | `0.35` | Boosting shrinkage factor $\eta$ multiplying each accepted residual stage. |
+| `--residual_reg_lambda` | `3e-4` | $L_2$ leaf/weight regularization strength for residual boosting stages. |
 | `--enable_stage1_deconv` | `False` | Experimental opt-in 1-step Empirical-Bayes Stage-1 smearing deconvolution. |
 | `--no_stage1_deconv` | `False` | Explicitly keep post-hoc Stage-1 smearing deconvolution disabled (default). |
 | `--stage1_deconv_tau` | `2.6` | Wiener SNR threshold $\tau$ for $\alpha = 0$ channels when `--enable_stage1_deconv` is active. |
@@ -280,7 +284,7 @@ When truth branches are found, Step 1 trains on reconstructed variables and Step
 | :--- | :--- | :--- |
 | `--step2_loss` | `"autodiff"` | Step-2 objective: `"autodiff"` (Riemannian score+value matching; auto-upgrades to `"aussie_autodiff"` when truth branches exist), `"aussie_autodiff"` (characteristic-kernel $\times$ ZCA-AutoDiff U-statistic deconvolution), `"spatial_autodiff"`, `"mse"`, `"gaussian"`, `"imq"`, or `"aussie_ntk"`. |
 | `--kernel_scale` | `1.0` | Kernel bandwidth scale $\Lambda$ for `"gaussian"` or `"imq"` kernel U-statistic losses. |
-| `--unfolder_hidden_units` | `256 128` | Hidden layer widths of the Step-2 conditional moment MLP. |
+| `--unfolder_hidden_units` | `512 256 128` | Hidden layer widths of the Step-2 conditional moment MLP. |
 | `--unfolder_activation` | `"silu"` | Step-2 activation function: `"silu"`, `"gelu"`, `"relu"`, or `"tanh"`. |
 | `--no_preconditioning` | `False` | Disable empirical acceptance-whitened matrix preconditioning $\mathbf{W}_{\text{acc}}$ in Step 2. |
 | `--no_multiscale_kinematics` | `False` | Disable multi-scale Gaussian RBF kinematic encoding in Step 2. |
@@ -298,7 +302,7 @@ When truth branches are found, Step 1 trains on reconstructed variables and Step
 | `--convergence_patience_step1` | `5` | Early-stopping plateau patience for Step 1 after warmup (`0` disables early stopping). |
 | `--convergence_patience_step2` | `5` | Early-stopping plateau patience for Step 2 after warmup (`0` disables early stopping). |
 | `--convergence_tol` | `1e-4` | Relative EMA validation loss change threshold for convergence tracking. |
-| `--moment_tol` | `1e-3` | Maximum epoch-to-epoch moment curve shift $\max |\Delta H|$ required for Step-2 early stopping. |
+| `--moment_tol` | `1e-3` | Maximum acceptance-weighted observable epoch-to-epoch moment shift $\max |\mathbf{G}_{\text{obs}}^{1/2} \Delta \boldsymbol{H}|$ required for Step-2 early stopping. |
 | `--kkt_z_tol` | `None` | Optional KKT harmonic residual $Z$-score ceiling required for Step-2 early stopping. |
 | `--seed` | `42` | Random seed for reproducible splits and initialization (pass `-1` for unseeded random). |
 | `--diagnostic_freq` | `10` | Epoch interval for saving intermediate marginal density and moment plots. |

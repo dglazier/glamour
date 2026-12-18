@@ -298,8 +298,20 @@ def main(args):
             float(np.sum(real_data["dependents"][:, j].astype(np.float64) * w_r, dtype=np.float64) / w_sum)
             for j in range(1, args.num_dependents)
         ]
+        sec_src = sim_data["true_dependents"] if args.has_truth_branches else sim_data["dependents"]
+        args.secondary_bounds = [
+            (float(np.min(sec_src[:, j])), float(np.max(sec_src[:, j])))
+            for j in range(1, args.num_dependents)
+        ]
+        rng_sec = np.random.default_rng(eff_seed if eff_seed is not None else 42)
+        q_sub = rng_sec.choice(len(sec_src), size=min(512, len(sec_src)), replace=False)
+        args.secondary_mc_samples = sec_src[q_sub, 1:].astype(np.float32).copy()
+        args.secondary_mc_weights = sim_data["weights"][q_sub].astype(np.float64).copy()
     else:
         args.default_secondary_deps = []
+        args.secondary_bounds = []
+        args.secondary_mc_samples = None
+        args.secondary_mc_weights = None
 
     print(">>> Scaling continuous features...")
     dep_scaler = Float32StandardScaler()
@@ -381,6 +393,16 @@ def main(args):
         step1_dataset, batch_size=max(eff_bs1, 16384), shuffle=False, indices=s1_val_idx
     )
 
+    if (
+        not args.pure_mlp_classifier
+        and "--dnn_hidden_units" in sys.argv
+        and "--kin_hidden_units" not in sys.argv
+    ):
+        print(
+            f"    [INFO] Semiparametric Step-1 active (kin_hidden_units={args.kin_hidden_units}, "
+            f"joint_hidden_units={args.joint_hidden_units}); note --dnn_hidden_units applies only "
+            f"with --pure_mlp_classifier (use --kin_hidden_units to resize the semiparametric trunk)."
+        )
     classifier = DeepDensityClassifier(sim_classifier_inputs.shape[1], args).to(device)
     classifier.fit_acceptance_preconditioner(
         sim_classifier_inputs, sim_data["weights"], device
@@ -438,6 +460,7 @@ def main(args):
                     args,
                     device,
                     out_dir=os.path.join(args.plot_dir, "diagnostics"),
+                    sim_data=sim_data,
                 )
 
         if is_converged:
@@ -468,6 +491,18 @@ def main(args):
             tau_a0=args.stage1_deconv_tau,
         )
         classifier.eval()
+
+    plot_density_projections(
+        classifier,
+        "step1_final",
+        epoch,
+        diagnostic_mass,
+        dep_scaler,
+        args,
+        device,
+        out_dir=os.path.join(args.plot_dir, "diagnostics"),
+        sim_data=sim_data,
+    )
 
     # =========================================================================
     # 3. COMPUTE JPAC BASES (Only required for precomputed kernel losses)
@@ -635,10 +670,11 @@ def main(args):
         tracker_2 = TrainingConvergenceTracker(
             patience=args.convergence_patience_step2,
             tol=args.convergence_tol,
-            min_epochs=min(max(12, int(0.25 * args.epochs_step2)), 25),
+            min_epochs=min(max(18, int(0.45 * args.epochs_step2)), 55),
             moment_tol=args.moment_tol,
             kkt_z_tol=args.kkt_z_tol,
             snapshot_from_start=True,
+            moment_proj=unfolder.obs_moment_proj,
         )
 
         unfolder.eval()
@@ -664,6 +700,8 @@ def main(args):
                 args,
                 device,
                 out_dir=os.path.join(args.plot_dir, "diagnostics"),
+                ref_step1_model=classifier,
+                sim_data=s2_sim_dict,
             )
             plot_diagnostic_moments(
                 unfolder,
@@ -758,6 +796,8 @@ def main(args):
                         args,
                         device,
                         out_dir=os.path.join(args.plot_dir, "diagnostics"),
+                        ref_step1_model=classifier,
+                        sim_data=s2_sim_dict,
                     )
                     plot_diagnostic_moments(
                         unfolder,
@@ -792,6 +832,18 @@ def main(args):
     if global_best_state is not None:
         unfolder.load_state_dict({k: v.to(device) for k, v in global_best_state.items()})
     unfolder.eval()
+    plot_density_projections(
+        unfolder,
+        "step2_final",
+        tracker_2.best_epoch if tracker_2.best_epoch >= 0 else epoch,
+        diagnostic_mass,
+        dep_scaler,
+        args,
+        device,
+        out_dir=os.path.join(args.plot_dir, "diagnostics"),
+        ref_step1_model=classifier,
+        sim_data=s2_sim_dict,
+    )
 
     # =========================================================================
     # 5. KINEMATIC EXTRACTION, UNCERTAINTIES & PLOTTING (1D or Multi-t Slices)
@@ -918,6 +970,11 @@ if __name__ == "__main__":
     parser.add_argument("--eval_t_slices", nargs="*", type=float, default=None)
     parser.add_argument("--truth_t_slices", nargs="*", type=str, default=None)
     parser.add_argument(
+        "--no_integrate_secondary",
+        action="store_true",
+        help="Evaluate top-level multi-D moments at fixed mean secondary kinematics instead of integrating over secondary variables.",
+    )
+    parser.add_argument(
         "--plot_l_scale",
         type=str,
         default="2L+1",
@@ -947,6 +1004,20 @@ if __name__ == "__main__":
         choices=["reco", "truth"],
     )
 
+    parser.add_argument(
+        "--kin_hidden_units",
+        nargs="+",
+        type=int,
+        default=[256, 128],
+        help="Hidden layer widths of the semiparametric Step-1 kinematic harmonic trunk (default: 256 128).",
+    )
+    parser.add_argument(
+        "--joint_hidden_units",
+        nargs="+",
+        type=int,
+        default=[192, 96],
+        help="Hidden layer widths of the semiparametric Step-1 joint residual branch (default: 192 96).",
+    )
     parser.add_argument("--dnn_hidden_units", nargs="+", type=int, default=[1024, 512, 256, 128])
     parser.add_argument(
         "--dnn_activation",
@@ -983,7 +1054,17 @@ if __name__ == "__main__":
     )
 
     # Differentiable Step-1 Residual Boosting options
-    parser.add_argument("--residual_stages", type=int, default=3)
+    parser.add_argument(
+        "--residual_stages",
+        type=int,
+        default=5,
+        help="Number of differentiable residual boosting stages enforced after Step 1 (0 disables).",
+    )
+    parser.add_argument(
+        "--gate_residual_stages",
+        action="store_true",
+        help="Opt-in held-out validation pruning of residual stages (by default all --residual_stages are enforced).",
+    )
     parser.add_argument(
         "--residual_type",
         type=str,
@@ -994,8 +1075,8 @@ if __name__ == "__main__":
     parser.add_argument("--residual_depth", type=int, default=3)
     parser.add_argument("--residual_epochs", type=int, default=12)
     parser.add_argument("--residual_lr", type=float, default=3e-3)
-    parser.add_argument("--residual_shrinkage", type=float, default=0.25)
-    parser.add_argument("--residual_reg_lambda", type=float, default=1e-3)
+    parser.add_argument("--residual_shrinkage", type=float, default=0.35)
+    parser.add_argument("--residual_reg_lambda", type=float, default=3e-4)
     parser.add_argument(
         "--enable_stage1_deconv",
         action="store_true",
@@ -1013,7 +1094,7 @@ if __name__ == "__main__":
         help="Empirical-Bayes Wiener SNR threshold tau when --enable_stage1_deconv is active (default: 2.6).",
     )
 
-    parser.add_argument("--unfolder_hidden_units", nargs="+", type=int, default=[256, 128])
+    parser.add_argument("--unfolder_hidden_units", nargs="+", type=int, default=[512, 256, 128])
     parser.add_argument(
         "--unfolder_activation", type=str, default="silu", choices=["silu", "gelu", "relu", "tanh"]
     )

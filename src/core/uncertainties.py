@@ -7,7 +7,12 @@ import torch.optim as optim
 
 from src.data.dataset import AussieStep1Dataset, AussieStep2Dataset, FastTensorDataLoader
 from src.core.trainer import Step1Trainer, Step2AussieTrainer, compute_adaptive_batch_and_ema
-from src.utils.diagnostics import extract_normalized_moment_grid, get_fixed_secondary_dependents
+from src.utils.diagnostics import (
+    extract_normalized_moment_grid,
+    extract_raw_moment_grid,
+    get_fixed_secondary_dependents,
+    should_integrate_secondary,
+)
 
 
 def _estimate_axis_bandwidth(
@@ -100,9 +105,11 @@ def compute_analytic_sandwich_uncertainties(
     t0 = time.time()
     unfolder_model.eval()
 
-    sec_vals = get_fixed_secondary_dependents(args, eval_t_override=eval_t_override)
+    integrate_sec = should_integrate_secondary(args, eval_t_override=eval_t_override)
+    ref_sec_vals = get_fixed_secondary_dependents(args, eval_t_override=eval_t_override)
+    sec_vals = [] if integrate_sec else ref_sec_vals
     mid_mass = 0.5 * (args.mass_min + args.mass_max)
-    fixed_ref = [mid_mass] + list(sec_vals)
+    fixed_ref = [mid_mass] + list(ref_sec_vals)
 
     if bandwidth_gev is not None and bandwidth_gev > 0:
         h_m = float(bandwidth_gev)
@@ -132,7 +139,7 @@ def compute_analytic_sandwich_uncertainties(
         h_ax = max(h_ax, 0.08 * max(hi_ax - lo_ax, 1e-4))
         sec_bandwidths.append(h_ax)
 
-    mass_grid, _ = extract_normalized_moment_grid(
+    mass_grid, raw_grid_coeffs = extract_raw_moment_grid(
         unfolder_model, dep_scaler, args, device, eval_t_override=eval_t_override
     )
     m_grid_t = torch.from_numpy(mass_grid.flatten()).to(device=device, dtype=torch.float32)  # (B_m,)
@@ -296,18 +303,6 @@ def compute_analytic_sandwich_uncertainties(
     data_pulls = np.zeros((B_m, D_act), dtype=np.float32)
     active_idx_np = active_idx.cpu().numpy()
 
-    grid_deps = np.zeros((B_m, args.num_dependents), dtype=np.float32)
-    grid_deps[:, 0] = mass_grid[:, 0]
-    for j, val in enumerate(sec_vals):
-        grid_deps[:, j + 1] = val
-    raw_grid_coeffs = (
-        unfolder_model.dependent_mlp(
-            torch.from_numpy(dep_scaler.transform(grid_deps)).to(device)
-        )
-        .cpu()
-        .numpy()
-    )
-
     eye_d = torch.eye(D_act, device=device, dtype=torch.float64)
     for b in range(B_m):
         M_b = M_resp[b].reshape(D_act, D_act)
@@ -346,7 +341,12 @@ def compute_analytic_sandwich_uncertainties(
     frac_gt_3sig = float(np.mean(np.abs(dyn_pulls) > 3.0))
 
     dt = time.time() - t0
-    sec_info = f" | t={sec_vals[0]:.3f} (h_t={sec_bandwidths[0]:.3f})" if sec_vals else ""
+    if integrate_sec:
+        sec_info = " | sec-integrated"
+    elif sec_vals:
+        sec_info = f" | t={sec_vals[0]:.3f} (h_t={sec_bandwidths[0]:.3f})"
+    else:
+        sec_info = ""
     resp_tag = "Deconv M_resp" if unfold_truth else "M_acc"
     print(
         f"    [UNCERTAINTY] Godambe Sandwich Estimator (Langenbruch 2022) | "
@@ -361,6 +361,7 @@ def compute_analytic_sandwich_uncertainties(
     if return_diagnostics:
         diag = {
             "h_m_gev": float(h_m),
+            "integrated_secondary": bool(integrate_sec),
             "sec_bandwidths": [float(x) for x in sec_bandwidths],
             "eval_sec_vals": [float(x) for x in sec_vals],
             "unfold_truth": bool(unfold_truth),

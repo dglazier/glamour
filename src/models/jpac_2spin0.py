@@ -1,5 +1,7 @@
+import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from src.physics.jpac_basis_2spin0 import DifferentiableJPACBasis
 from src.models.classifier import MultiScaleKinematicEncoder
 
@@ -7,12 +9,14 @@ from src.models.classifier import MultiScaleKinematicEncoder
 class MomentPreconditioner(nn.Module):
     """
     Output preconditioning layer placed at the end of `dependent_mlp`:
-      - Supports both diagonal full-sphere scaling and full empirical acceptance-whitened
-        matrix preconditioning `W_full` (`W_full^T M_acc W_full = I`), reducing the Step-2
-        Hessian condition number across polar/equatorial detector holes from ~340 down to ~1.0.
+      - Supports Schur-orthogonal multiplicative intensity x normalized-shape preconditioning
+        (`W_shape_full` + `phi_mean_full`), decoupling scalar kinematic yield `I_0(M, t, ...)`
+        from polar-hole Legendre moments (`H(0,2,0), H(0,4,0), H(0,6,0)`) so steep exp(-b t) or
+        resonant mass yield profiles never induce polar-hole pedestals!
+      - Also supports diagonal full-sphere scaling and legacy additive matrix preconditioning.
       - Strictly masks unphysical M=0 nodes for alpha=2,3 to 0.0.
-      - Calling `unfolder.dependent_mlp(deps)` transparently returns physical moments H^alpha_{LM}
-        in the exact original normalization.
+      - Calling `unfolder.dependent_mlp(deps)` transparently returns physical unnormalized moments
+        `[H^0_{00}, H^alpha_{LM}, ...]` in the exact original normalization.
     """
 
     def __init__(self, scales: torch.Tensor, valid_mask: torch.Tensor):
@@ -20,13 +24,39 @@ class MomentPreconditioner(nn.Module):
         self.register_buffer("scales", scales.clone())
         self.register_buffer("valid_mask", valid_mask.clone())
         self.register_buffer("W_full", torch.diag(scales * valid_mask))
+        self.register_buffer("W_shape_full", torch.diag(scales * valid_mask))
+        self.register_buffer("phi_mean_full", torch.zeros_like(scales))
         self.use_matrix = False
+        self.use_multiplicative = False
+        self.sp_shift = math.log(math.e - 1.0)
 
     def set_matrix_preconditioner(self, W_full: torch.Tensor):
         self.W_full.copy_(W_full)
         self.use_matrix = True
+        self.use_multiplicative = False
+
+    def set_multiplicative_preconditioner(
+        self, W_shape_full: torch.Tensor, phi_mean_full: torch.Tensor
+    ):
+        self.W_shape_full.copy_(W_shape_full)
+        self.phi_mean_full.copy_(phi_mean_full)
+        self.use_multiplicative = True
+        self.use_matrix = False
 
     def forward(self, raw_y: torch.Tensor) -> torch.Tensor:
+        if self.use_multiplicative:
+            a_acc = F.softplus(raw_y[:, 0:1] + self.sp_shift, beta=1.0) + 1e-6
+            y_shape = raw_y.clone()
+            y_shape[:, 0] = 0.0
+            h_tilde = (y_shape @ self.W_shape_full.T) * self.valid_mask
+            acc_factor = 0.05 + F.softplus(
+                1.0 + torch.sum(h_tilde * self.phi_mean_full[None, :], dim=1, keepdim=True) - 0.05,
+                beta=12.0,
+            )
+            i0 = a_acc / acc_factor
+            out = i0 * h_tilde
+            out[:, 0:1] = i0
+            return out
         if self.use_matrix:
             return (raw_y @ self.W_full.T) * self.valid_mask
         return raw_y * self.scales * self.valid_mask
@@ -94,7 +124,7 @@ class JPAC2Spin0Net(nn.Module):
         self.basis_generator = DifferentiableJPACBasis(self.l_max, self.use_circular_pol)
         self._build_norm_inv()
 
-        hidden_units = getattr(args, "unfolder_hidden_units", [256, 128])
+        hidden_units = getattr(args, "unfolder_hidden_units", [512, 256, 128])
         act_str = getattr(args, "unfolder_activation", "silu").lower()
 
         act_map = {
@@ -120,6 +150,7 @@ class JPAC2Spin0Net(nn.Module):
 
         scales, valid_mask = self._compute_preconditioner_tensors(ref_lambda=2.0)
         self.preconditioner = MomentPreconditioner(scales, valid_mask)
+        self.obs_moment_proj = None
 
         # Keep [trunk, final_layer, preconditioner] Sequential structure so
         # `list(dependent_mlp.children())[:-2]` in uncertainties.py inspects `trunk` directly.
@@ -207,6 +238,8 @@ class JPAC2Spin0Net(nn.Module):
         hel_arr = sim_data["true_helicity"] if unfold_truth else sim_data["helicity"]
 
         gram = torch.zeros((D_act, D_act), device=device, dtype=torch.float64)
+        sum_phi = torch.zeros(D_act, device=device, dtype=torch.float64)
+        gram_reco = torch.zeros((D_act, D_act), device=device, dtype=torch.float64) if unfold_truth else None
         w_sum = 0.0
         n_sim = len(sim_data["weights"])
         for s in range(0, n_sim, 32768):
@@ -225,28 +258,78 @@ class JPAC2Spin0Net(nn.Module):
             if self.use_circular_pol:
                 cols.append(bases["f3"] * self.n3)
             phi = torch.cat(cols, dim=1)[:, act_idx].double()
+            sum_phi += (phi * w).sum(dim=0)
             gram += phi.T @ (phi * w)
+
+            if unfold_truth:
+                cr = torch.as_tensor(sim_data["cos_th"][s:e], dtype=torch.float32, device=device)
+                pr = torch.as_tensor(sim_data["phi"][s:e], dtype=torch.float32, device=device)
+                polr = torch.as_tensor(sim_data["pol_phi"][s:e], dtype=torch.float32, device=device)
+                helr = (
+                    torch.as_tensor(sim_data["helicity"][s:e], dtype=torch.float32, device=device)
+                    if (self.use_circular_pol and sim_data["helicity"] is not None)
+                    else None
+                )
+                br = self.basis_generator(cr, pr, polr, helr, self.p_lin, self.p_circ)
+                cols_r = [br["f0"] * self.n0, br["f1"] * self.n1, br["f2"] * self.n2]
+                if self.use_circular_pol:
+                    cols_r.append(br["f3"] * self.n3)
+                phi_r = torch.cat(cols_r, dim=1)[:, act_idx].double()
+                gram_reco += phi_r.T @ (phi_r * w)
+
             w_sum += float(w.sum().item())
         gram /= max(w_sum, 1e-12)
+        if unfold_truth:
+            gram_reco /= max(w_sum, 1e-12)
+        else:
+            gram_reco = gram
 
-        evals, evecs = torch.linalg.eigh(gram)
-        inv_sqrt = 1.0 / torch.sqrt(torch.clamp(evals, min=1e-6) + damping)
-        W_act = evecs * inv_sqrt[None, :]
+        # Build dimensionless reconstructed-acceptance Fisher metric G_obs^{1/2} so Step-2
+        # moment convergence (`dH_max < moment_tol`) weights every eigenmode by its true
+        # observable leverage (1.0 on 4pi unpolarized modes, P_gamma/sqrt(2) on polarized modes,
+        # and sqrt(lambda_hole) on polar-hole collinear combinations), preventing unobservable
+        # nullspace jitter from blocking early stopping or causing late-epoch drift.
+        sz = self.num_moments_per_alpha
+        n0_rep = self.n0.repeat(self.num_alphas)[act_idx].double()
+        inv_sqrt_n0 = 1.0 / torch.sqrt(torch.clamp(n0_rep, min=1.0))
+        g_obs = gram_reco * (inv_sqrt_n0[:, None] * inv_sqrt_n0[None, :])
+        evals_obs, evecs_obs = torch.linalg.eigh(g_obs)
+        l_obs_act = (torch.sqrt(torch.clamp(evals_obs, min=0.0))[:, None] * evecs_obs.T).float()
+        sign_full = torch.ones(D_tot, device=device, dtype=torch.float32)
+        sign_full[sz : 2 * sz] = -1.0
+        proj_full = torch.zeros((D_act, D_tot), device=device, dtype=torch.float32)
+        proj_full[:, act_idx] = l_obs_act
+        proj_full = proj_full * sign_full[None, :]
+        self.obs_moment_proj = proj_full.detach().cpu().numpy()
 
-        e0 = torch.zeros(D_act, device=device, dtype=torch.float64)
-        e0[0] = 1.0
-        y_init_act = torch.linalg.solve(W_act, e0)
+        # Fit Schur-orthogonal shape preconditioner on centered angular features (excluding
+        # index 0 = H^0_{00}) with correlation-space damping so M=0 polar holes never couple
+        # to exponential-t / resonant yield changes and Alpha-1 hole modes never amplify noise.
+        mean_phi = sum_phi / max(w_sum, 1e-12)
+        shape_act = act_idx[1:]
+        mean_s = mean_phi[1:]
+        cov_s = gram[1:, 1:] - torch.outer(mean_s, mean_s)
 
-        W_full = torch.zeros((D_tot, D_tot), device=device, dtype=torch.float32)
-        idx_r, idx_c = torch.meshgrid(act_idx, act_idx, indexing="ij")
-        W_full[idx_r, idx_c] = W_act.float()
+        d_norm = torch.sqrt(torch.clamp(torch.diagonal(cov_s), min=1e-12))
+        inv_d = 1.0 / d_norm
+        cov_corr = cov_s * (inv_d[:, None] * inv_d[None, :])
+        evals_s, evecs_s = torch.linalg.eigh(cov_corr)
+        corr_damping = max(float(damping) * 6.0, 1.2e-3)
+        inv_sqrt_s = 1.0 / torch.sqrt(torch.clamp(evals_s, min=1e-6) + corr_damping)
+        W_shape_act = inv_d[:, None] * (evecs_s * inv_sqrt_s[None, :])
 
-        y_init_full = torch.zeros(D_tot, device=device, dtype=torch.float32)
-        y_init_full[act_idx] = y_init_act.float()
+        W_shape_full = torch.zeros((D_tot, D_tot), device=device, dtype=torch.float32)
+        if shape_act.numel() > 0:
+            idx_r, idx_c = torch.meshgrid(shape_act, shape_act, indexing="ij")
+            W_shape_full[idx_r, idx_c] = W_shape_act.float()
+
+        phi_mean_full = torch.zeros(D_tot, device=device, dtype=torch.float32)
+        if shape_act.numel() > 0:
+            phi_mean_full[shape_act] = mean_s.float()
 
         nn.init.zeros_(self.final_linear.weight)
-        self.final_linear.bias.data.copy_(y_init_full)
-        self.preconditioner.set_matrix_preconditioner(W_full)
+        nn.init.zeros_(self.final_linear.bias)
+        self.preconditioner.set_multiplicative_preconditioner(W_shape_full, phi_mean_full)
 
     def combine_coeffs_and_bases(self, coeffs, jpac_bases_dict):
         sz = self.num_moments_per_alpha

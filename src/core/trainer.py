@@ -85,7 +85,9 @@ def compute_adaptive_batch_and_ema(
         eff_ema = 0.0
     else:
         max_safe_ema = 1.0 - (6.0 / max(float(total_steps), 30.0))
-        eff_ema = min(float(requested_ema_decay), max(0.85, max_safe_ema))
+        multi_epoch_ema = min(1.0 - (1.0 / max(2.0 * float(steps_per_epoch), 10.0)), 0.9978)
+        target_ema = max(float(requested_ema_decay), multi_epoch_ema)
+        eff_ema = min(target_ema, max(0.85, max_safe_ema))
     return eff_bs, eff_ema
 
 
@@ -242,7 +244,9 @@ class Step1Trainer:
         """
         Trains K sequential, shrinkage-damped C^infinity differentiable residual stages
         (Soft Oblivious Decision Trees or Harmonic Bottleneck MLPs) on top of the frozen
-        base DNN logits, with a strict held-out validation gate guaranteeing zero detriment.
+        base DNN logits. By default, all `num_stages` requested stages are enforced (since
+        Step 2 filters out orthogonal high-frequency leaf variance while retaining L <= L_max
+        harmonic bias reductions); pass `--gate_residual_stages` for opt-in validation pruning.
 
         100M-Event Memory-Safe Design:
           - Never caches the 104-column `z_harm` feature matrix in RAM (saves >80 GB at 100M events!);
@@ -258,6 +262,7 @@ class Step1Trainer:
         res_lr = float(getattr(args, "residual_lr", 3e-3))
         res_reg = float(getattr(args, "residual_reg_lambda", 1e-3))
         res_type = getattr(args, "residual_type", "soft_trees")
+        gate_stages = bool(getattr(args, "gate_residual_stages", False))
 
         self.model.eval()
         base_params = (
@@ -272,17 +277,20 @@ class Step1Trainer:
         nd = self.model.num_dependents
 
         with torch.no_grad():
-            base_val_loss = 0.0
+            base_val_sum, base_val_n = 0.0, 0
             for batch in val_loader:
                 x, y, w = [b.to(self.device, non_blocking=True) for b in batch]
-                base_val_loss += float(
+                b_sz = int(x.size(0))
+                base_val_sum += b_sz * float(
                     compute_bregman_step1_loss(self.model(x), y, w, loss_type=self.loss_type).item()
                 )
-            best_val_loss = base_val_loss / max(len(val_loader), 1)
+                base_val_n += b_sz
+            best_val_loss = base_val_sum / max(base_val_n, 1)
 
+        mode_label = "Zero-Detriment Val Gate" if gate_stages else f"Enforced {num_stages} Stages"
         print(
-            f">>> Training up to {num_stages} Differentiable Residual Stages "
-            f"({res_type}, Zero-Detriment Val Gate | Baseline Val: {best_val_loss:.5f})..."
+            f">>> Training {num_stages} Differentiable Residual Stages "
+            f"({res_type}, {mode_label} | Baseline Val: {best_val_loss:.5f})..."
         )
 
         n_tr = len(train_loader.indices)
@@ -414,10 +422,11 @@ class Step1Trainer:
 
                 new_stage.eval()
                 with torch.no_grad(), ema_res.average_parameters(new_stage):
-                    v_tot, v_batches = 0.0, 0
+                    v_tot, v_count = 0.0, 0
                     if use_scalar_cache:
                         for s in range(0, n_va, bs):
                             e = min(s + bs, n_va)
+                            b_sz = e - s
                             xb, yb, wb = val_loader.dataset.gather_batch(va_order[s:e])
                             xb = xb.to(self.device, non_blocking=True)
                             yb = yb.to(self.device, non_blocking=True)
@@ -430,21 +439,25 @@ class Step1Trainer:
                                 if getattr(self.model, "has_negative_weights", False)
                                 else (lb + delta_l)
                             )
-                            v_tot += float(
+                            v_tot += b_sz * float(
                                 compute_bregman_step1_loss(cl, yb, wb, loss_type=self.loss_type).item()
                             )
-                            v_batches += 1
+                            v_count += b_sz
                     else:
                         for batch in val_loader:
                             xb, yb, wb = [b.to(self.device, non_blocking=True) for b in batch]
+                            b_sz = int(xb.size(0))
                             cl = self.model(xb)
-                            v_tot += float(
+                            v_tot += b_sz * float(
                                 compute_bregman_step1_loss(cl, yb, wb, loss_type=self.loss_type).item()
                             )
-                            v_batches += 1
-                    stage_val = v_tot / max(v_batches, 1)
+                            v_count += b_sz
+                    stage_val = v_tot / max(v_count, 1)
 
-                if stage_val < best_stage_val - min_val_gain:
+                if not gate_stages:
+                    best_stage_val = stage_val
+                    best_stage_state = {k: v.cpu().clone() for k, v in ema_res.shadow.items()}
+                elif stage_val < best_stage_val - min_val_gain:
                     best_stage_val = stage_val
                     best_stage_state = {k: v.cpu().clone() for k, v in ema_res.shadow.items()}
 
@@ -465,8 +478,9 @@ class Step1Trainer:
                             xb, _, _ = val_loader.dataset.gather_batch(va_order[s:e])
                             zb = _extract_z_on_gpu(xb.to(self.device))
                             prev_l_va[s:e] += (self.model.residual_shrinkage * new_stage(zb)).cpu()
+                act_tag = "ACCEPTED" if gate_stages else "APPLIED"
                 print(
-                    f"    [BOOST] Stage {stage_idx}/{num_stages} ACCEPTED | "
+                    f"    [BOOST] Stage {stage_idx}/{num_stages} {act_tag} | "
                     f"Val Risk: {best_val_loss:.5f} -> {best_stage_val:.5f}"
                 )
                 best_val_loss = best_stage_val
@@ -832,10 +846,20 @@ class Step2AussieTrainer:
         sum_p2 = torch.zeros(D_tot, device=self.device, dtype=torch.float64)
         n_events = 0
 
-        num_mbins = 16
+        nd_eval = int(self.unfolder.num_dependents)
+        if nd_eval >= 2:
+            num_mbins = 12
+            num_tbins = 4
+            t_edges = torch.linspace(-1.60, 1.60, num_tbins + 1, device=self.device)
+        else:
+            num_mbins = 16
+            num_tbins = 1
+            t_edges = None
+        num_cells = num_mbins * num_tbins
         m_edges = torch.linspace(-1.80, 1.80, num_mbins + 1, device=self.device)
-        bin_sum_p = torch.zeros((num_mbins, D_act), device=self.device, dtype=torch.float64)
-        bin_w = torch.zeros((num_mbins, 1), device=self.device, dtype=torch.float64)
+        bin_sum_p = torch.zeros((num_cells, D_act), device=self.device, dtype=torch.float64)
+        bin_w = torch.zeros((num_cells, 1), device=self.device, dtype=torch.float64)
+        bin_r1_w = torch.zeros((num_cells, 1), device=self.device, dtype=torch.float64)
         val_pw_mse_sum = 0.0
         val_w_sum = 0.0
 
@@ -862,7 +886,7 @@ class Step2AussieTrainer:
                             v_loss_b, ratio_1, _, _, _ = self.aussie_ad_loss_fn(
                                 x_reco, ratio_2.detach(), weights=weights, r1_cached=r1_cached
                             )
-                            total_val_loss += abs(float(v_loss_b.item()))
+                            total_val_loss += float(v_loss_b.item())
                             n_batches += 1
                         else:
                             ratio_1 = (
@@ -916,13 +940,22 @@ class Step2AussieTrainer:
                     val_pw_mse_sum += float((weights * diff_r.square()).double().sum().item())
                     val_w_sum += float(weights.double().sum().item())
 
-                    b_idx = torch.clamp(
+                    m_idx = torch.clamp(
                         torch.bucketize(x_reco[:, 0].contiguous(), m_edges) - 1, 0, num_mbins - 1
                     )
+                    if t_edges is not None:
+                        t_idx = torch.clamp(
+                            torch.bucketize(x_reco[:, 1].contiguous(), t_edges) - 1, 0, num_tbins - 1
+                        )
+                        b_idx = m_idx * num_tbins + t_idx
+                    else:
+                        b_idx = m_idx
                     p_act = p_batch[:, vmask]
                     w_d = weights.double()
+                    r1_w_d = (weights * ratio_1.detach()).double()
                     bin_sum_p.index_add_(0, b_idx, p_act)
                     bin_w.index_add_(0, b_idx, w_d)
+                    bin_r1_w.index_add_(0, b_idx, r1_w_d)
 
         val_loss = total_val_loss / max(n_batches, 1)
 
@@ -950,7 +983,10 @@ class Step2AussieTrainer:
 
             occ = bin_w.squeeze(-1) > 10.0
             if torch.any(occ):
-                bin_means = bin_sum_p[occ] / torch.clamp(bin_w[occ], min=1.0)
+                # Normalize each kinematic cell by its local mean intensity floor so high-t
+                # exponentially damped cells (e.g. t=0.75) carry equal moment-closure weight!
+                cell_scale = torch.clamp(bin_r1_w[occ], min=0.25 * torch.clamp(bin_w[occ], min=1.0))
+                bin_means = bin_sum_p[occ] / cell_scale
                 binned_harm_mse = float(torch.mean(bin_means.square()).item())
             else:
                 binned_harm_mse = float(torch.mean(mean_all[vmask].square()).item())
@@ -959,7 +995,7 @@ class Step2AussieTrainer:
                 pw_mse = val_pw_mse_sum / max(val_w_sum, 1.0)
                 s1s2_chi2 = 0.5 * pw_mse + 5.0 * binned_harm_mse
             else:
-                s1s2_chi2 = 10.0 * binned_harm_mse + 0.25 * abs(val_loss)
+                s1s2_chi2 = 10.0 * binned_harm_mse + 0.5 * max(float(val_loss), 0.0)
 
         if return_s1s2_chi2:
             return val_loss, kkt_max_z, sector_rms, s1s2_chi2
@@ -987,6 +1023,7 @@ class TrainingConvergenceTracker:
         moment_tol=None,
         kkt_z_tol=None,
         snapshot_from_start=False,
+        moment_proj=None,
     ):
         self.patience = patience
         self.tol = tol
@@ -995,6 +1032,9 @@ class TrainingConvergenceTracker:
         self.moment_tol = moment_tol
         self.kkt_z_tol = kkt_z_tol
         self.snapshot_from_start = bool(snapshot_from_start)
+        self.moment_proj = (
+            np.asarray(moment_proj, dtype=np.float32) if moment_proj is not None else None
+        )
 
         self.ema_loss = None
         self.initial_scale = None
@@ -1004,6 +1044,7 @@ class TrainingConvergenceTracker:
         self.best_state = None
         self.rel_change = float("inf")
         self.moment_max_delta = float("inf")
+        self.moment_raw_max_delta = float("inf")
         self.kkt_max_z = float("inf")
         self._prev_moments = None
         self._step_count = 0
@@ -1019,7 +1060,11 @@ class TrainingConvergenceTracker:
         checkpoint_metric=None,
     ):
         self._step_count += 1
-        monitored = float(val_loss) if val_loss is not None else float(current_loss)
+        monitored = (
+            float(checkpoint_metric)
+            if checkpoint_metric is not None
+            else (float(val_loss) if val_loss is not None else float(current_loss))
+        )
         ckpt_score = float(checkpoint_metric) if checkpoint_metric is not None else monitored
 
         if kkt_max_z is not None:
@@ -1028,7 +1073,16 @@ class TrainingConvergenceTracker:
         if moment_snapshot is not None:
             snap = np.asarray(moment_snapshot, dtype=np.float32)
             if self._prev_moments is not None:
-                self.moment_max_delta = float(np.max(np.abs(snap - self._prev_moments)))
+                diff = snap - self._prev_moments
+                self.moment_raw_max_delta = float(np.max(np.abs(diff)))
+                n_b = diff.shape[0]
+                edge = n_b // 20 if n_b >= 20 else 0
+                diff_in = diff[edge : n_b - edge] if edge > 0 else diff
+                if self.moment_proj is not None and diff_in.shape[-1] == self.moment_proj.shape[1]:
+                    obs_diff = np.abs(diff_in @ self.moment_proj.T)
+                    self.moment_max_delta = float(np.percentile(obs_diff, 98.0))
+                else:
+                    self.moment_max_delta = float(np.max(np.abs(diff_in)))
             self._prev_moments = snap.copy()
 
         def _snapshot_weights():
@@ -1051,7 +1105,7 @@ class TrainingConvergenceTracker:
         if math.isfinite(monitored):
             prev_ema = self.ema_loss
             self.ema_loss = self.beta * self.ema_loss + (1.0 - self.beta) * monitored
-            denom = max(abs(prev_ema), 0.05 * self.initial_scale, 1e-3)
+            denom = max(abs(prev_ema), 0.25 * self.initial_scale, 1e-3)
             self.rel_change = abs(self.ema_loss - prev_ema) / denom
         self._latest_state = _snapshot_weights()
 

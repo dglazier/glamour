@@ -238,7 +238,7 @@ class DeepDensityClassifier(nn.Module):
         self.l_max = getattr(args, "l_max", 6)
         self.p_lin = getattr(args, "p_gamma_lin", 0.35)
         self.p_circ = getattr(args, "p_gamma_circ", 0.65)
-        self.residual_shrinkage = float(getattr(args, "residual_shrinkage", 0.25))
+        self.residual_shrinkage = float(getattr(args, "residual_shrinkage", 0.35))
         self.n_real_events = max(int(getattr(args, "n_real_events", 100_000)), 1000)
 
         num_angle_cols = 4 if self.use_circular_pol else 3
@@ -285,61 +285,73 @@ class DeepDensityClassifier(nn.Module):
             self.register_buffer("n3", n3)
 
             act_idx = []
+            shape_idx = []
             pol_sector_w = []
+            pol_sector_w_shape = []
             sector_alpha = []
             for a in range(num_alphas):
                 k = 0
                 for L in range(self.l_harm + 1):
                     for M in range(0, L + 1):
                         if not (a in (2, 3) and M == 0):
-                            act_idx.append(a * sz + k)
+                            flat_k = a * sz + k
+                            act_idx.append(flat_k)
                             sector_alpha.append(a)
                             # Zero smoothing on well-measured alpha=0 modes; L-calibrated k^4 noise filter
                             # on P_gamma-suppressed linear/circular polarization sectors (linear in 2L+1
                             # matching Fisher norm n_{1,2} ~ P_gamma^2 (2L+1) so L=4..6 peaks are preserved!):
                             if a == 0:
-                                pol_sector_w.append(0.0)
+                                pw = 0.0
                             elif a in (1, 2):
-                                pol_sector_w.append(float(2 * L + 1) * 1.5e-6)
+                                pw = float(2 * L + 1) * 1.5e-6
                             else:
-                                pol_sector_w.append(float(2 * L + 1) * 3.5e-7)
+                                pw = float(2 * L + 1) * 3.5e-7
+                            pol_sector_w.append(pw)
+                            if not (a == 0 and L == 0 and M == 0):
+                                shape_idx.append(flat_k)
+                                pol_sector_w_shape.append(pw)
                         k += 1
 
             self.register_buffer("act_idx", torch.tensor(act_idx, dtype=torch.long))
+            self.register_buffer("shape_idx", torch.tensor(shape_idx, dtype=torch.long))
             self.register_buffer("sector_alpha", torch.tensor(sector_alpha, dtype=torch.long))
             self.register_buffer("pol_curv_w", torch.tensor(pol_sector_w, dtype=torch.float32))
+            self.register_buffer("pol_curv_w_shape", torch.tensor(pol_sector_w_shape, dtype=torch.float32))
             self.D_act = len(act_idx)
+            self.D_shape = len(shape_idx)
             self.register_buffer("W_act", torch.eye(self.D_act))
+            self.register_buffer("W_shape", torch.eye(self.D_shape))
+            self.register_buffer("phi_shape_mean", torch.zeros(self.D_shape))
             self.register_buffer("hole_eigen_w", torch.zeros(self.D_act))
+            self.register_buffer("hole_eigen_w_shape", torch.zeros(self.D_shape))
 
             self.kin_enc = MultiScaleKinematicEncoder(self.num_dependents, n_fine=20, n_coarse=8)
-            kin_hidden = [256, 128]
+            kin_hidden = list(getattr(args, "kin_hidden_units", [256, 128]))
             k_layers = []
             cur_d = self.kin_enc.out_dim
             for u in kin_hidden:
-                k_layers.append(nn.Linear(cur_d, u))
+                k_layers.append(nn.Linear(cur_d, int(u)))
                 k_layers.append(act_layer())
-                cur_d = u
-            out_lin = nn.Linear(cur_d, self.D_act)
+                cur_d = int(u)
+            out_lin = nn.Linear(cur_d, 1 + self.D_shape)
             nn.init.zeros_(out_lin.weight)
             nn.init.zeros_(out_lin.bias)
-            out_lin.bias.data[0] = 1.0
             k_layers.append(out_lin)
             self.kin_mlp = nn.Sequential(*k_layers)
 
-            # Keep base Step-1 strictly harmonic (`joint_residual_scale = 0.0` by default) so an
-            # unstructured scalar-mass Dropout MLP cannot steal & blur narrow resonance peaks;
-            # non-harmonic smearing / L > L_max terms are captured sequentially by `residual_stages`.
             eff_angle_dim = 8 if self.use_circular_pol else 7
             drop_j = float(np.clip(0.08 * math.sqrt(100_000.0 / self.n_real_events), 0.01, 0.15))
-            self.network = nn.Sequential(
-                nn.Linear(self.num_dependents + eff_angle_dim, 192),
-                act_layer(),
-                nn.Dropout(drop_j),
-                nn.Linear(192, 96),
-                act_layer(),
-                nn.Linear(96, 1),
-            )
+            joint_hidden = list(getattr(args, "joint_hidden_units", [192, 96]))
+            j_layers = []
+            cur_j = self.num_dependents + eff_angle_dim
+            for j_idx, u_j in enumerate(joint_hidden):
+                j_layers.append(nn.Linear(cur_j, int(u_j)))
+                j_layers.append(act_layer())
+                if j_idx == 0 and drop_j > 0.0:
+                    j_layers.append(nn.Dropout(drop_j))
+                cur_j = int(u_j)
+            j_layers.append(nn.Linear(cur_j, 1))
+            self.network = nn.Sequential(*j_layers)
             nn.init.zeros_(self.network[-1].weight)
             nn.init.zeros_(self.network[-1].bias)
             self.joint_residual_scale = float(getattr(args, "joint_residual_scale", 0.12))
@@ -387,6 +399,15 @@ class DeepDensityClassifier(nn.Module):
             cols.append(bases["f3"] * self.n3)
         return torch.cat(cols, dim=1)[:, self.act_idx]
 
+    def _dual_basis_shape(self, u_hat, v_hat, helicity=None):
+        bases = self.basis_gen.forward_manifold(
+            u_hat, v_hat, helicity=helicity, p_gamma_lin=self.p_lin, p_gamma_circ=self.p_circ
+        )
+        cols = [bases["f0"] * self.n0, bases["f1"] * self.n1, bases["f2"] * self.n2]
+        if self.use_circular_pol:
+            cols.append(bases["f3"] * self.n3)
+        return torch.cat(cols, dim=1)[:, self.shape_idx]
+
     @torch.no_grad()
     def fit_acceptance_preconditioner(self, sim_inputs_np, sim_weights_np, device):
         """
@@ -396,7 +417,8 @@ class DeepDensityClassifier(nn.Module):
         if not self.use_semiparametric:
             return
         nd = self.num_dependents
-        gram = torch.zeros((self.D_act, self.D_act), device=device, dtype=torch.float64)
+        sum_phi = torch.zeros(self.D_shape, device=device, dtype=torch.float64)
+        gram = torch.zeros((self.D_shape, self.D_shape), device=device, dtype=torch.float64)
         w_sum = 0.0
         n = len(sim_inputs_np)
         for s in range(0, n, 32768):
@@ -405,33 +427,32 @@ class DeepDensityClassifier(nn.Module):
             wb = torch.as_tensor(sim_weights_np[s:e], dtype=torch.float64, device=device).view(-1, 1)
             u_h, v_h = angles_to_uv(xb[:, nd], xb[:, nd + 1], xb[:, nd + 2])
             hel = xb[:, nd + 3] if self.use_circular_pol else None
-            phi = self._dual_basis_act(u_h, v_h, helicity=hel).double()
+            phi = self._dual_basis_shape(u_h, v_h, helicity=hel).double()
+            sum_phi += (phi * wb).sum(dim=0)
             gram += phi.T @ (phi * wb)
             w_sum += float(wb.sum().item())
-        gram /= max(w_sum, 1e-12)
+        mean_phi = sum_phi / max(w_sum, 1e-12)
+        cov = (gram / max(w_sum, 1e-12)) - torch.outer(mean_phi, mean_phi)
 
-        d_norm = torch.sqrt(torch.clamp(torch.diagonal(gram), min=1e-12))
+        d_norm = torch.sqrt(torch.clamp(torch.diagonal(cov), min=1e-12))
         inv_d = 1.0 / d_norm
-        gram_corr = gram * (inv_d[:, None] * inv_d[None, :])
+        cov_corr = cov * (inv_d[:, None] * inv_d[None, :])
 
-        evals, evecs = torch.linalg.eigh(gram_corr)
-        damping = 8e-4 * (100_000.0 / max(float(self.n_real_events), 20_000.0))
+        evals, evecs = torch.linalg.eigh(cov_corr)
+        damping = 3e-4 * (100_000.0 / max(float(self.n_real_events), 20_000.0))
         inv_sqrt = 1.0 / torch.sqrt(torch.clamp(evals, min=1e-6) + damping)
-        W_act = inv_d[:, None] * (evecs * inv_sqrt[None, :])
-
-        e0 = torch.zeros(self.D_act, device=device, dtype=torch.float64)
-        e0[0] = 1.0
-        y0 = torch.linalg.solve(W_act, e0)
+        W_shape = inv_d[:, None] * (evecs * inv_sqrt[None, :])
 
         # Target ONLY severe acceptance-hole null modes (evals < 0.040, e.g. M=0 polar holes at 0.005)
         # so narrow peaks in well-measured modes like H(0,1,0) (eval ~ 0.17) are 100% unsmoothed!
-        hole_w = torch.clamp(0.040 / torch.clamp(evals, min=1e-4) - 1.0, min=0.0).float()
+        hole_w = torch.clamp(0.012 / torch.clamp(evals, min=1e-4) - 1.0, min=0.0).float()
 
-        self.W_act.copy_(W_act.float())
-        self.hole_eigen_w.copy_(hole_w)
+        self.W_shape.copy_(W_shape.float())
+        self.phi_shape_mean.copy_(mean_phi.float())
+        self.hole_eigen_w_shape.copy_(hole_w)
         out_lin = self.kin_mlp[-1]
         nn.init.zeros_(out_lin.weight)
-        out_lin.bias.data.copy_(y0.float())
+        # Zero-init bias implies l0=0, y_shape=0 => R_harm == 1.0 everywhere!
 
     @torch.no_grad()
     def fit_stage1_smearing_deconvolution(
@@ -643,11 +664,24 @@ class DeepDensityClassifier(nn.Module):
                 f"Sharpened Modes: {n_act}"
             )
 
+    def _eval_log_r_harm_and_shape(self, deps, u_hat, v_hat, helicity=None):
+        phi_s = self._dual_basis_shape(u_hat, v_hat, helicity=helicity)
+        raw = self.kin_mlp(self.kin_enc(deps))
+        l0 = torch.clamp(raw[:, 0:1], min=-10.0, max=10.0)
+        y_s = raw[:, 1:]
+        c_tilde = y_s @ self.W_shape.T
+        shape_raw = 1.0 + torch.sum(c_tilde * phi_s, dim=1, keepdim=True)
+        shape_pos = 0.015 + F.softplus(shape_raw - 0.015, beta=18.0)
+        acc_mean_factor = 0.05 + F.softplus(
+            1.0 + torch.sum(c_tilde * self.phi_shape_mean[None, :], dim=1, keepdim=True) - 0.05,
+            beta=12.0,
+        )
+        log_r = l0 + torch.log(shape_pos) - torch.log(acc_mean_factor)
+        return log_r, shape_raw
+
     def _eval_r_harm(self, deps, u_hat, v_hat, helicity=None):
-        phi_act = self._dual_basis_act(u_hat, v_hat, helicity=helicity)
-        y = self.kin_mlp(self.kin_enc(deps))
-        c_act = y @ self.W_act.T
-        return torch.sum(c_act * phi_act, dim=1, keepdim=True)
+        log_r, _ = self._eval_log_r_harm_and_shape(deps, u_hat, v_hat, helicity=helicity)
+        return torch.exp(torch.clamp(log_r, min=-12.0, max=12.0))
 
     def _apply_corrector_obj(self, corr, logits, deps, u_hat, v_hat, helicity=None):
         if corr is None or not corr.is_active:
@@ -685,25 +719,29 @@ class DeepDensityClassifier(nn.Module):
             if self.use_circular_pol
             else None
         )
-        r_4pi = self._eval_r_harm(d_sub, u_u, v_u, helicity=hel_u)
-        pos_pen = 0.25 * torch.mean(F.relu(0.015 - r_4pi).square())
+        _, shape_4pi = self._eval_log_r_harm_and_shape(d_sub, u_u, v_u, helicity=hel_u)
+        pos_pen = 0.25 * torch.mean(F.relu(0.015 - shape_4pi).square())
 
         B_s = min(512, B)
         ds = d_sub[:B_s]
-        delta = torch.randn_like(ds) * 0.08
+        step_vec = torch.tensor(
+            [0.07] + [0.20] * (self.num_dependents - 1), device=dev, dtype=dtype
+        )
+        delta = torch.randn_like(ds) * step_vec[None, :]
         delta_sq = torch.clamp((delta ** 2).sum(dim=1, keepdim=True), min=1e-4)
-        y0 = self.kin_mlp(self.kin_enc(ds))
-        yp = self.kin_mlp(self.kin_enc(ds + delta))
-        ym = self.kin_mlp(self.kin_enc(ds - delta))
+        y0 = self.kin_mlp(self.kin_enc(ds))[:, 1:]
+        yp = self.kin_mlp(self.kin_enc(ds + delta))[:, 1:]
+        ym = self.kin_mlp(self.kin_enc(ds - delta))[:, 1:]
         curv_y = (yp - 2.0 * y0 + ym) / delta_sq
-        curv_c = curv_y @ self.W_act.T
+        curv_c = curv_y @ self.W_shape.T
 
         scale_n = 100_000.0 / float(self.n_real_events)
-        hole_pen = (6.0e-5 * scale_n) * torch.mean(
-            torch.sum((curv_y ** 2) * self.hole_eigen_w[None, :], dim=1)
+        scale_hole = min(scale_n, scale_n ** 2)
+        hole_pen = (2.5e-5 * scale_hole) * torch.mean(
+            torch.sum((curv_y ** 2) * self.hole_eigen_w_shape[None, :], dim=1)
         )
         pol_pen = scale_n * torch.mean(
-            torch.sum((curv_c ** 2) * self.pol_curv_w[None, :], dim=1)
+            torch.sum((curv_c ** 2) * self.pol_curv_w_shape[None, :], dim=1)
         )
         return pos_pen + hole_pen + pol_pen
 
@@ -854,9 +892,7 @@ class DeepDensityClassifier(nn.Module):
 
     def compute_base_logits(self, deps, u_hat, v_hat, helicity=None, apply_deconv=True, apply_cal=True):
         if self.use_semiparametric:
-            r_harm = self._eval_r_harm(deps, u_hat, v_hat, helicity=helicity)
-            r_pos = 0.015 + F.softplus(r_harm - 0.015, beta=18.0)
-            logits = torch.log(r_pos)
+            logits, _ = self._eval_log_r_harm_and_shape(deps, u_hat, v_hat, helicity=helicity)
             if abs(self.joint_residual_scale) > 1e-8:
                 xi = self.build_manifold_features(deps, u_hat, v_hat, helicity=helicity)
                 logits = logits + self._bound_residual_shift(self.joint_residual_scale * self.network(xi))
